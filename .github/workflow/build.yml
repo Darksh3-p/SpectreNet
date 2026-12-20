@@ -1,0 +1,82 @@
+name: Build SpectreNet (Windows installer)
+
+# Put this file at .github/workflows/build-windows.yml
+# Put the project zip (any name, ending .zip) in the repo ROOT.
+# Only a push that adds or changes a .zip in the root (or a manual run from the
+# Actions tab) builds the installer. Zips inside folders are ignored.
+
+on:
+  push:
+    paths:
+      - "*.zip"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Unzip source code
+        shell: pwsh
+        run: |
+          # Root-level zips only (no recursion).
+          $zips = @(Get-ChildItem -Path . -Filter '*.zip' -File)
+          if ($zips.Count -eq 0) { throw "No .zip file found in the repo root." }
+
+          # Prefer the zip that the latest push added or changed; otherwise the newest file.
+          $zip = $null
+          $changed = @(git diff --name-only --diff-filter=AM HEAD~1 HEAD -- ':(glob)*.zip' 2>$null)
+          if ($changed.Count -gt 0) {
+            $zip = $zips | Where-Object { $_.Name -eq $changed[0] } | Select-Object -First 1
+          }
+          if (-not $zip) {
+            $zip = $zips | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          }
+          Write-Host "Using $($zip.Name)"
+
+          Expand-Archive -Path $zip.FullName -DestinationPath build -Force
+          $conf = Get-ChildItem -Path build -Recurse -Filter tauri.conf.json | Select-Object -First 1
+          if (-not $conf) { throw "tauri.conf.json not found inside $($zip.Name)." }
+          $proj = $conf.Directory.Parent.FullName.Replace('\', '/')
+          Write-Host "Project directory: $proj"
+          "PROJECT_DIR=$proj" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Install Rust (stable, MSVC)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "${{ env.PROJECT_DIR }}/src-tauri -> target"
+
+      - name: Cache tauri-cli
+        id: cli-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri.exe
+          key: tauri-cli-v2-windows
+
+      - name: Install tauri-cli
+        if: steps.cli-cache.outputs.cache-hit != 'true'
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build installer
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: cargo tauri build
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpectreNet-installer
+          path: |
+            ${{ env.PROJECT_DIR }}/src-tauri/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
